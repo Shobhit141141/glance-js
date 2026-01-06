@@ -38,7 +38,19 @@ export function getNodeText(node: ts.Node, sourceFile: ts.SourceFile): string {
 }
 
 export function getNodeLineNumber(node: ts.Node, sourceFile: ts.SourceFile): number {
-  return sourceFile.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+  try {
+    const start = node.getStart(sourceFile);
+    return sourceFile.getLineAndCharacterOfPosition(start).line + 1;
+  } catch (error) {
+    // Fallback: try without sourceFile
+    try {
+      const start = node.getStart();
+      return sourceFile.getLineAndCharacterOfPosition(start).line + 1;
+    } catch {
+      // Last resort: return 0 if we can't determine the line
+      return 0;
+    }
+  }
 }
 
 export function isCallExpression(node: ts.Node, methodName?: string): node is ts.CallExpression {

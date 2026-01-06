@@ -4,12 +4,11 @@ import * as fs from 'fs';
 import { ImportInfo } from '../types';
 
 export class ImportResolver {
-  private fileMap: Map<string, ts.SourceFile> = new Map();
   private importMap: Map<string, ImportInfo[]> = new Map();
-  private rootDir: string;
 
   constructor(rootDir: string) {
-    this.rootDir = rootDir;
+    // rootDir is kept for potential future use
+    void rootDir;
   }
 
   /**

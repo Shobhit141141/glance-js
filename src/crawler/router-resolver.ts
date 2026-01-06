@@ -1,8 +1,5 @@
 import * as ts from 'typescript';
-import * as path from 'path';
 import {
-  getCallExpressionMethodName,
-  getCallExpressionObject,
   getStringLiteralValue,
   isCallExpression,
 } from '../utils/ast-helpers';

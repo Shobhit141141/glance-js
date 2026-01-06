@@ -19,14 +19,283 @@ export class ValidationParser {
       return undefined;
     }
 
-    // Look for Zod schemas in the route handler or nearby code
-    const schemas = this.findZodSchemas(sourceFile, route);
+    // First, try to parse Fastify route options (TypeBox schemas)
+    const fastifySchemas = this.parseFastifyRouteOptions(route, sourceFile);
+    if (fastifySchemas && (fastifySchemas.body || fastifySchemas.query || fastifySchemas.params)) {
+      return fastifySchemas;
+    }
 
-    if (schemas.body || schemas.query || schemas.params) {
-      return schemas;
+    // Fall back to Zod schemas in the route handler or nearby code
+    const zodSchemas = this.findZodSchemas(sourceFile, route);
+
+    if (zodSchemas.body || zodSchemas.query || zodSchemas.params) {
+      return zodSchemas;
     }
 
     return undefined;
+  }
+
+  /**
+   * Parse Fastify route options to extract TypeBox schemas
+   */
+  private parseFastifyRouteOptions(route: Route, sourceFile: ts.SourceFile): ValidationSchema | undefined {
+    // Find the route call expression at the given line number
+    const routeCall = this.findRouteCallExpression(sourceFile, route.lineNumber);
+    if (!routeCall || routeCall.arguments.length < 3) {
+      return undefined;
+    }
+
+    // Fastify pattern: fastify.get(path, options, handler)
+    const optionsArg = routeCall.arguments[1];
+    if (!ts.isObjectLiteralExpression(optionsArg)) {
+      return undefined;
+    }
+
+    const validation: ValidationSchema = {};
+
+    // Look for schema property in options
+    const schemaProp = optionsArg.properties.find(
+      (prop: ts.ObjectLiteralElementLike) => ts.isPropertyAssignment(prop) && getIdentifierName(prop.name) === "schema"
+    ) as ts.PropertyAssignment | undefined;
+
+    if (!schemaProp || !ts.isObjectLiteralExpression(schemaProp.initializer)) {
+      return undefined;
+    }
+
+    const schemaObj = schemaProp.initializer;
+
+    // Extract body, query, params schemas
+    schemaObj.properties.forEach((prop) => {
+      if (ts.isPropertyAssignment(prop)) {
+        const propName = getIdentifierName(prop.name);
+        if (propName === "body" || propName === "query" || propName === "querystring" || propName === "params") {
+          const parsed = this.parseTypeBoxSchema(prop.initializer);
+          if (parsed) {
+            if (propName === "body") {
+              validation.body = parsed;
+            } else if (propName === "query" || propName === "querystring") {
+              validation.query = parsed;
+            } else if (propName === "params") {
+              validation.params = parsed;
+            }
+          }
+        }
+      }
+    });
+
+    return Object.keys(validation).length > 0 ? validation : undefined;
+  }
+
+  /**
+   * Find route call expression at a specific line number
+   */
+  private findRouteCallExpression(sourceFile: ts.SourceFile, lineNumber: number): ts.CallExpression | undefined {
+    let found: ts.CallExpression | undefined;
+
+    const visit = (node: ts.Node) => {
+      if (ts.isCallExpression(node)) {
+        const nodeLine = sourceFile.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+        if (nodeLine === lineNumber) {
+          found = node;
+          return;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+
+    visit(sourceFile);
+    return found;
+  }
+
+  /**
+   * Parse a TypeBox schema (Type.Object, Type.String, etc.)
+   */
+  private parseTypeBoxSchema(node: ts.Expression): ZodSchema | undefined {
+    // Handle Type.Object({ ... })
+    if (ts.isCallExpression(node)) {
+      const methodName = getCallExpressionMethodName(node);
+      if (methodName === "Object") {
+        return this.parseTypeBoxObject(node);
+      }
+    }
+
+    // Handle variable reference (e.g., analyticsQuerySchema)
+    if (ts.isIdentifier(node)) {
+      const sourceFile = node.getSourceFile();
+      if (sourceFile) {
+        const schemaVar = this.findTypeBoxSchemaVariable(node.text, sourceFile);
+        if (schemaVar) {
+          return this.parseTypeBoxSchema(schemaVar);
+        }
+      }
+    }
+
+    return undefined;
+  }
+
+  /**
+   * Parse Type.Object({ ... })
+   */
+  private parseTypeBoxObject(node: ts.CallExpression): ZodSchema | undefined {
+    if (node.arguments.length === 0) {
+      return undefined;
+    }
+
+    const arg = node.arguments[0];
+    if (!ts.isObjectLiteralExpression(arg)) {
+      return undefined;
+    }
+
+    const properties: Record<string, ZodSchema> = {};
+    const required: string[] = [];
+
+    arg.properties.forEach((prop: ts.ObjectLiteralElementLike) => {
+      if (ts.isPropertyAssignment(prop)) {
+        const name = getIdentifierName(prop.name) || prop.name.getText();
+        const schema = this.parseTypeBoxField(prop.initializer);
+
+        if (schema) {
+          properties[name] = schema;
+          // TypeBox fields are required unless wrapped in Type.Optional()
+          if (!this.isOptionalType(prop.initializer)) {
+            required.push(name);
+          }
+        }
+      }
+    });
+
+    return {
+      type: "object",
+      properties,
+      required,
+    };
+  }
+
+  /**
+   * Parse a TypeBox field (Type.String(), Type.Number(), etc.)
+   */
+  private parseTypeBoxField(node: ts.Expression): ZodSchema | undefined {
+    let baseType: string = "unknown";
+    const constraints: FieldConstraints = {};
+
+    // Handle Type.Optional(Type.String())
+    if (ts.isCallExpression(node)) {
+      const methodName = getCallExpressionMethodName(node);
+      if (methodName === "Optional") {
+        const innerType = node.arguments[0];
+        const innerSchema = this.parseTypeBoxField(innerType);
+        if (innerSchema) {
+          return { ...innerSchema, constraints: { ...innerSchema.constraints, ...constraints } };
+        }
+        return undefined;
+      }
+
+      // Handle Type.Union([...])
+      if (methodName === "Union") {
+        return { type: "union", constraints };
+      }
+
+      // Handle Type.Enum(...)
+      if (methodName === "Enum") {
+        return { type: "string", constraints: { ...constraints } };
+      }
+
+      // Handle base types: Type.String(), Type.Number(), etc.
+      if (methodName) {
+        baseType = this.mapTypeBoxType(methodName);
+        this.parseTypeBoxConstraints(node, constraints);
+      }
+    }
+
+    return {
+      type: baseType as any,
+      constraints: Object.keys(constraints).length > 0 ? constraints : undefined,
+    };
+  }
+
+  /**
+   * Check if a type is wrapped in Type.Optional()
+   */
+  private isOptionalType(node: ts.Expression): boolean {
+    if (ts.isCallExpression(node)) {
+      const methodName = getCallExpressionMethodName(node);
+      return methodName === "Optional";
+    }
+    return false;
+  }
+
+  /**
+   * Parse TypeBox constraints (format, minLength, etc.)
+   */
+  private parseTypeBoxConstraints(node: ts.CallExpression, constraints: FieldConstraints): void {
+    if (node.arguments.length === 0) {
+      return;
+    }
+
+    const arg = node.arguments[0];
+    if (!ts.isObjectLiteralExpression(arg)) {
+      return;
+    }
+
+    arg.properties.forEach((prop) => {
+      if (ts.isPropertyAssignment(prop)) {
+        const propName = getIdentifierName(prop.name);
+        if (propName === "format") {
+          if (ts.isStringLiteral(prop.initializer)) {
+            constraints.format = prop.initializer.text;
+          }
+        } else if (propName === "minLength" || propName === "minimum") {
+          if (ts.isNumericLiteral(prop.initializer)) {
+            constraints.min = parseInt(prop.initializer.text, 10);
+          }
+        } else if (propName === "maxLength" || propName === "maximum") {
+          if (ts.isNumericLiteral(prop.initializer)) {
+            constraints.max = parseInt(prop.initializer.text, 10);
+          }
+        }
+      }
+    });
+  }
+
+  /**
+   * Map TypeBox type name to our type
+   */
+  private mapTypeBoxType(typeBoxType: string): string {
+    const typeMap: Record<string, string> = {
+      String: "string",
+      Number: "number",
+      Boolean: "boolean",
+      Date: "string",
+      Array: "array",
+      Object: "object",
+      Union: "union",
+      Enum: "string",
+    };
+
+    return typeMap[typeBoxType] || "unknown";
+  }
+
+  /**
+   * Find TypeBox schema variable definition
+   */
+  private findTypeBoxSchemaVariable(varName: string, sourceFile: ts.SourceFile): ts.Expression | undefined {
+    let found: ts.Expression | undefined;
+
+    const visit = (node: ts.Node) => {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.name.text === varName &&
+        node.initializer
+      ) {
+        found = node.initializer;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+
+    visit(sourceFile);
+    return found;
   }
 
   /**

@@ -13,20 +13,18 @@ export class TypeInference {
       return 'unknown';
     }
 
-    // Handle primitive types
-    if (ts.isKeywordTypeNode(typeNode)) {
-      switch (typeNode.kind) {
-        case ts.SyntaxKind.StringKeyword:
-          return 'string';
-        case ts.SyntaxKind.NumberKeyword:
-          return 'number';
-        case ts.SyntaxKind.BooleanKeyword:
-          return 'boolean';
-        case ts.SyntaxKind.VoidKeyword:
-          return 'void';
-        default:
-          return 'unknown';
-      }
+    // Handle primitive types by checking the kind directly
+    if (typeNode.kind === ts.SyntaxKind.StringKeyword) {
+      return 'string';
+    }
+    if (typeNode.kind === ts.SyntaxKind.NumberKeyword) {
+      return 'number';
+    }
+    if (typeNode.kind === ts.SyntaxKind.BooleanKeyword) {
+      return 'boolean';
+    }
+    if (typeNode.kind === ts.SyntaxKind.VoidKeyword) {
+      return 'void';
     }
 
     // Handle type references
@@ -62,9 +60,9 @@ export class TypeInference {
   }
 
   /**
-   * Normalize type string from TypeScript checker
+   * Normalize type string from TypeScript checker (public for use in RequestShapeAnalyzer)
    */
-  private normalizeTypeString(typeString: string): string {
+  normalizeTypeString(typeString: string): string {
     // Remove generic parameters for simplicity
     const withoutGenerics = typeString.split('<')[0].trim();
 
@@ -89,7 +87,6 @@ export class TypeInference {
     property: ts.PropertySignature,
     checker: ts.TypeChecker
   ): FieldInfo {
-    const name = property.name?.getText() || 'unknown';
     const type = this.inferType(property.type, checker);
     const required = !property.questionToken;
 
